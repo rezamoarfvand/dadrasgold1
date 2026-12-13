@@ -1,5 +1,7 @@
 import logging
+import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -29,6 +31,7 @@ HEADERS = {
     "X-Client-Name": "DadrasGold",
 }
 
+
 def resolve_dir(env_name, default_path):
     """پوشه را از متغیر محیطی می‌خواند؛ اگر نسبی بود، نسبت به ریشه پروژه."""
     raw_value = os.getenv(env_name, "").strip()
@@ -49,8 +52,12 @@ DATA_DIR = resolve_dir("DATA_DIR", BASE_DIR / "data")
 LOG_DIR = resolve_dir("LOG_DIR", BASE_DIR / "logs")
 DB_PATH = DATA_DIR / "subscribers.db"
 
-DEFAULT_AUTO_INTERVAL_MINUTES = 30
+OWNER_USERNAME = os.getenv("OWNER_USERNAME", "rezamaarfvand").strip().lstrip("@").lower()
+CHANNEL_ID = os.getenv("CHANNEL_ID", "@dadrasgoldprice").strip()
+
+DEFAULT_AUTO_INTERVAL_MINUTES = 2
 MIN_AUTO_INTERVAL_MINUTES = 1
+MAX_AUTO_INTERVAL_MINUTES = 1440
 
 MAX_SEND_ATTEMPTS = 3
 DEFAULT_RETRY_AFTER = 5
@@ -70,6 +77,9 @@ ITEMS = [
 ]
 
 logger = logging.getLogger("dadrasgold")
+
+# وضعیت انتظار برای دریافت ورودی (فقط در حافظه؛ موقت است)
+pending_input = {}
 
 
 # -------------------------
@@ -102,46 +112,20 @@ def setup_logging():
     stream_handler.setFormatter(formatter)
 
     logger.setLevel(logging.INFO)
+    logger.handlers.clear()
     logger.addHandler(file_handler)
     logger.addHandler(stream_handler)
     logger.propagate = False
 
 
-def get_auto_interval_minutes():
-    raw_value = os.getenv("AUTO_INTERVAL_MINUTES", "").strip()
-
-    if not raw_value:
-        return DEFAULT_AUTO_INTERVAL_MINUTES
-
-    try:
-        minutes = float(raw_value)
-    except ValueError:
-        logger.warning(
-            "مقدار AUTO_INTERVAL_MINUTES معتبر نیست (%s). مقدار پیش‌فرض %s دقیقه استفاده می‌شود.",
-            raw_value,
-            DEFAULT_AUTO_INTERVAL_MINUTES,
-        )
-        return DEFAULT_AUTO_INTERVAL_MINUTES
-
-    if minutes < MIN_AUTO_INTERVAL_MINUTES:
-        logger.warning(
-            "AUTO_INTERVAL_MINUTES کمتر از %s دقیقه است. به %s دقیقه تغییر کرد.",
-            MIN_AUTO_INTERVAL_MINUTES,
-            MIN_AUTO_INTERVAL_MINUTES,
-        )
-        return MIN_AUTO_INTERVAL_MINUTES
-
-    return minutes
-
-
 def interval_label(minutes):
     if float(minutes).is_integer():
         return fa_digits(int(minutes))
-    return fa_digits(f"{minutes:.1f}")
+    return fa_digits(f"{minutes:.2f}".rstrip("0").rstrip("."))
 
 
 # -------------------------
-# پایگاه داده کاربران
+# پایگاه داده تنظیمات
 # -------------------------
 
 @contextmanager
@@ -165,46 +149,89 @@ def init_database():
     with db_connection() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS subscribers (
-                chat_id TEXT PRIMARY KEY,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             )
         """)
 
 
-def subscribe(chat_id):
+def get_setting(key, default=None):
     with db_connection() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO subscribers (chat_id) VALUES (?)",
-            (str(chat_id),)
-        )
-
-
-def unsubscribe(chat_id):
-    with db_connection() as conn:
-        conn.execute(
-            "DELETE FROM subscribers WHERE chat_id = ?",
-            (str(chat_id),)
-        )
-
-
-def is_subscribed(chat_id):
-    with db_connection() as conn:
-        result = conn.execute(
-            "SELECT 1 FROM subscribers WHERE chat_id = ?",
-            (str(chat_id),)
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            (key,),
         ).fetchone()
 
-    return result is not None
+    if row is None:
+        return default
+    return row[0]
 
 
-def get_subscribers():
+def set_setting(key, value):
     with db_connection() as conn:
-        rows = conn.execute(
-            "SELECT chat_id FROM subscribers"
-        ).fetchall()
+        conn.execute(
+            """
+            INSERT INTO settings (key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, str(value)),
+        )
 
-    return [row[0] for row in rows]
+
+def get_auto_enabled():
+    value = get_setting("auto_enabled")
+    if value is None:
+        return True
+    return value == "1"
+
+
+def set_auto_enabled(enabled):
+    set_setting("auto_enabled", "1" if enabled else "0")
+
+
+def get_interval_minutes():
+    raw_value = get_setting("interval_minutes")
+    if raw_value is None:
+        return DEFAULT_AUTO_INTERVAL_MINUTES
+
+    try:
+        minutes = float(raw_value)
+    except (TypeError, ValueError):
+        return DEFAULT_AUTO_INTERVAL_MINUTES
+
+    if not math.isfinite(minutes) or minutes < MIN_AUTO_INTERVAL_MINUTES:
+        return DEFAULT_AUTO_INTERVAL_MINUTES
+
+    return minutes
+
+
+def set_interval_minutes(minutes):
+    set_setting("interval_minutes", minutes)
+
+
+def get_settings():
+    return {
+        "auto_enabled": get_auto_enabled(),
+        "interval_minutes": get_interval_minutes(),
+    }
+
+
+# -------------------------
+# دسترسی مالک
+# -------------------------
+
+def is_owner(message):
+    sender = message.get("from")
+    if not isinstance(sender, dict):
+        return False
+
+    username = (sender.get("username") or "").strip().lstrip("@").lower()
+    if not username:
+        return False
+
+    return username == OWNER_USERNAME
 
 
 # -------------------------
@@ -238,6 +265,32 @@ def to_number(value):
         return float(text)
     except ValueError:
         return None
+
+
+def parse_interval_minutes(text):
+    """ورودی کاربر را به دقیقه تبدیل می‌کند؛ اگر معتبر نبود None برمی‌گرداند."""
+    if text is None:
+        return None
+
+    raw = str(text).strip().translate(
+        str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")
+    )
+    raw = raw.replace("٫", ".").replace("،", ".").replace(",", ".")
+    raw = raw.replace("\u200c", " ")
+
+    match = re.search(r"(?<!\d)[+-]?\d+(?:\.\d+)?", raw)
+    if not match:
+        return None
+
+    try:
+        value = float(match.group(0))
+    except ValueError:
+        return None
+
+    if not math.isfinite(value):
+        return None
+
+    return value
 
 
 def format_number(value):
@@ -439,6 +492,32 @@ def get_updates(offset=None):
     return response.json()
 
 
+def set_bot_commands():
+    """ثبت دستورات ربات در پنل بله (به‌صورت بهترین تلاش)."""
+    commands = [
+        {"command": "price", "description": "دریافت فوری قیمت‌ها"},
+        {"command": "subscribe", "description": "فعال‌سازی/تنظیم گزارش خودکار"},
+        {"command": "unsubscribe", "description": "غیرفعال‌سازی گزارش خودکار"},
+        {"command": "status", "description": "وضعیت ربات"},
+        {"command": "help", "description": "راهنما"},
+    ]
+
+    try:
+        response = requests.post(
+            f"{BALE_URL}/setMyCommands",
+            json={"commands": commands},
+            timeout=20,
+        )
+        response.raise_for_status()
+        result = response.json()
+        if result.get("ok"):
+            logger.info("دستورات پنل ربات ثبت شد.")
+        else:
+            logger.warning("ثبت دستورات پنل ربات تأیید نشد: %s", result)
+    except Exception as error:
+        logger.warning("ثبت دستورات پنل ربات ناموفق بود: %s", error)
+
+
 # -------------------------
 # دستورات کاربران
 # -------------------------
@@ -456,19 +535,84 @@ def normalize_command(text):
     return command.lower()
 
 
-def handle_message(message, auto_interval_minutes):
-    chat_id = str(message["chat"]["id"])
-    command = normalize_command(message.get("text"))
+def command_argument(text):
+    """متن بعد از دستور را برمی‌گرداند."""
+    text = (text or "").strip()
+    parts = text.split(maxsplit=1)
+    if len(parts) < 2:
+        return ""
+    return parts[1].strip()
 
-    if command == "/start":
+
+def ask_for_interval(chat_id):
+    pending_input[chat_id] = "interval"
+    send_message(
+        chat_id,
+        "لطفاً فاصله ارسال خودکار را به دقیقه وارد کنید.\n"
+        f"مثال: {fa_digits('2')}\n\n"
+        f"حداقل: {interval_label(MIN_AUTO_INTERVAL_MINUTES)} دقیقه\n"
+        f"حداکثر: {interval_label(MAX_AUTO_INTERVAL_MINUTES)} دقیقه"
+    )
+
+
+def apply_interval_input(chat_id, text):
+    minutes = parse_interval_minutes(text)
+
+    if minutes is None:
         send_message(
             chat_id,
-            "سلام! به ربات قیمت زنده طلای دادرس خوش آمدید.\n\n"
-            "دستورات ربات:\n"
+            "مقدار واردشده معتبر نیست.\n"
+            f"لطفاً فقط یک عدد بر حسب دقیقه بفرستید (مثلاً {fa_digits('2')})."
+        )
+        return
+
+    if minutes < MIN_AUTO_INTERVAL_MINUTES or minutes > MAX_AUTO_INTERVAL_MINUTES:
+        send_message(
+            chat_id,
+            "بازه زمانی مجاز نیست.\n"
+            f"لطفاً عددی بین {interval_label(MIN_AUTO_INTERVAL_MINUTES)} تا {interval_label(MAX_AUTO_INTERVAL_MINUTES)} دقیقه وارد کنید."
+        )
+        return
+
+    set_interval_minutes(minutes)
+    set_auto_enabled(True)
+    pending_input.pop(chat_id, None)
+
+    send_message(
+        chat_id,
+        "گزارش خودکار فعال شد.\n"
+        f"قیمت‌ها هر {interval_label(minutes)} دقیقه یک‌بار در کانال {CHANNEL_ID} ارسال می‌شوند."
+    )
+    logger.info(
+        "گزارش خودکار فعال شد. بازه: %s دقیقه. کانال: %s",
+        minutes,
+        CHANNEL_ID,
+    )
+
+
+def handle_message(message):
+    chat_id = str(message["chat"]["id"])
+    text = (message.get("text") or "").strip()
+    command = normalize_command(text)
+
+    if command:
+        pending_input.pop(chat_id, None)
+
+    if command == "/start":
+        settings = get_settings()
+        status_line = "فعال" if settings["auto_enabled"] else "غیرفعال"
+        send_message(
+            chat_id,
+            "سلام! ربات قیمت زنده طلای دادرس آماده است.\n\n"
+            f"این ربات فقط برای @{OWNER_USERNAME} فعال است.\n"
+            f"گزارش خودکار در کانال {CHANNEL_ID} ارسال می‌شود.\n"
+            f"وضعیت فعلی گزارش خودکار: {status_line}\n"
+            f"بازه فعلی: هر {interval_label(settings['interval_minutes'])} دقیقه\n\n"
+            "دستورات:\n"
             "/price - دریافت فوری قیمت‌ها\n"
-            "/subscribe - فعال‌سازی گزارش خودکار\n"
+            "/subscribe - فعال‌سازی/تنظیم زمان گزارش خودکار\n"
             "/unsubscribe - غیرفعال‌سازی گزارش خودکار\n"
-            "/status - وضعیت عضویت\n"
+            "/status - وضعیت ربات\n"
             "/help - راهنما"
         )
 
@@ -486,40 +630,36 @@ def handle_message(message, auto_interval_minutes):
             )
 
     elif command == "/subscribe":
-        if is_subscribed(chat_id):
-            send_message(
-                chat_id,
-                "عضویت شما از قبل فعال است."
-            )
+        argument = command_argument(text)
+        if argument:
+            apply_interval_input(chat_id, argument)
         else:
-            subscribe(chat_id)
-            send_message(
-                chat_id,
-                "عضویت شما با موفقیت فعال شد.\n"
-                f"از این پس گزارش قیمت‌ها تقریباً هر {interval_label(auto_interval_minutes)} دقیقه ارسال می‌شود.\n"
-                "برای لغو عضویت /unsubscribe را بفرستید."
-            )
+            ask_for_interval(chat_id)
 
     elif command == "/unsubscribe":
-        if is_subscribed(chat_id):
-            unsubscribe(chat_id)
-            send_message(
-                chat_id,
-                "عضویت خودکار شما غیرفعال شد."
-            )
-        else:
-            send_message(
-                chat_id,
-                "شما عضو گزارش خودکار نیستید."
-            )
+        set_auto_enabled(False)
+        send_message(
+            chat_id,
+            "گزارش خودکار غیرفعال شد.\n"
+            "برای فعال‌سازی دوباره /subscribe را بفرستید."
+        )
+        logger.info("گزارش خودکار توسط مالک غیرفعال شد.")
 
     elif command == "/status":
-        if is_subscribed(chat_id):
-            status = "گزارش خودکار برای شما فعال است."
+        settings = get_settings()
+        if settings["auto_enabled"]:
+            status = "فعال"
         else:
-            status = "گزارش خودکار برای شما غیرفعال است."
+            status = "غیرفعال"
 
-        send_message(chat_id, status)
+        send_message(
+            chat_id,
+            "وضعیت ربات:\n"
+            f"گزارش خودکار: {status}\n"
+            f"بازه ارسال: هر {interval_label(settings['interval_minutes'])} دقیقه\n"
+            f"کانال مقصد: {CHANNEL_ID}\n"
+            f"مالک مجاز: @{OWNER_USERNAME}"
+        )
 
     elif command == "/help":
         send_message(
@@ -527,47 +667,59 @@ def handle_message(message, auto_interval_minutes):
             "راهنمای ربات طلای دادرس\n\n"
             "/start - شروع\n"
             "/price - قیمت فوری\n"
-            "/subscribe - فعال‌سازی گزارش خودکار\n"
+            "/subscribe - فعال‌سازی/تنظیم زمان گزارش خودکار (ربات زمان را به دقیقه می‌پرسد)\n"
             "/unsubscribe - لغو گزارش خودکار\n"
-            "/status - وضعیت عضویت\n"
+            "/status - وضعیت ربات\n"
             "/help - راهنما"
         )
+
+    elif pending_input.get(chat_id) == "interval":
+        if not text:
+            ask_for_interval(chat_id)
+            return
+        apply_interval_input(chat_id, text)
 
 
 # -------------------------
 # ارسال گزارش خودکار
 # -------------------------
 
-def send_automatic_report():
-    subscribers = get_subscribers()
+def send_automatic_report_to_channel():
+    logger.info("ارسال گزارش خودکار به کانال %s ...", CHANNEL_ID)
 
-    if not subscribers:
-        return
+    report = build_price_report()
+    send_message(CHANNEL_ID, report)
 
-    logger.info("ارسال گزارش خودکار برای %s کاربر...", len(subscribers))
+    logger.info("گزارش خودکار به کانال ارسال شد.")
 
-    try:
-        report = build_price_report()
-    except Exception as error:
-        logger.exception("خطا در تهیه گزارش خودکار: %s", error)
-        return
 
-    for chat_id in subscribers:
+def auto_report_loop(stop_event):
+    """ارسال گزارش خودکار بر اساس بازه تنظیم‌شده."""
+    last_sent_at = time.monotonic()
+
+    while not stop_event.is_set():
         try:
-            send_message(chat_id, report)
-            logger.info("گزارش ارسال شد: %s", chat_id)
+            settings = get_settings()
+            if settings["auto_enabled"]:
+                interval_seconds = max(
+                    settings["interval_minutes"] * 60,
+                    MIN_AUTO_INTERVAL_MINUTES * 60,
+                )
+                now = time.monotonic()
 
+                if now - last_sent_at >= interval_seconds:
+                    try:
+                        send_automatic_report_to_channel()
+                    except Exception as error:
+                        logger.exception("خطا در ارسال گزارش خودکار: %s", error)
+                    last_sent_at = time.monotonic()
+            else:
+                # پس از فعال‌سازی دوباره، یک بازه کامل صبر شود.
+                last_sent_at = time.monotonic()
         except Exception as error:
-            logger.warning("خطا در ارسال به کاربر %s: %s", chat_id, error)
+            logger.exception("خطا در حلقه گزارش خودکار: %s", error)
 
-
-def auto_report_loop(interval_seconds, stop_event):
-    """ارسال گزارش خودکار در ترد جدا؛ حلقه دریافت پیام را قفل نمی‌کند."""
-    while not stop_event.wait(interval_seconds):
-        try:
-            send_automatic_report()
-        except Exception as error:
-            logger.exception("خطا در ارسال گزارش خودکار: %s", error)
+        stop_event.wait(5)
 
 
 # -------------------------
@@ -576,30 +728,35 @@ def auto_report_loop(interval_seconds, stop_event):
 
 def main():
     setup_logging()
-
-    auto_interval_minutes = get_auto_interval_minutes()
-    auto_interval = auto_interval_minutes * 60
-
     init_database()
 
+    settings = get_settings()
+
     logger.info("ربات قیمت زنده طلای دادرس فعال شد.")
-    logger.info("سیستم عضویت خودکار آماده است.")
-    logger.info("فاصله ارسال خودکار: %s دقیقه.", auto_interval_minutes)
+    logger.info("مالک مجاز: @%s", OWNER_USERNAME)
+    logger.info("کانال مقصد: %s", CHANNEL_ID)
+    logger.info("وضعیت ارسال خودکار: %s", "فعال" if settings["auto_enabled"] else "غیرفعال")
+    logger.info("فاصله ارسال خودکار: %s دقیقه", settings["interval_minutes"])
     logger.info("فایل پایگاه داده: %s", DB_PATH)
+
+    set_bot_commands()
 
     stop_event = threading.Event()
     report_thread = threading.Thread(
         target=auto_report_loop,
-        args=(auto_interval, stop_event),
+        args=(stop_event,),
         name="auto-report",
         daemon=True,
     )
     report_thread.start()
 
-    logger.info(
-        "نخستین گزارش خودکار حدود %s ثانیه دیگر ارسال می‌شود.",
-        int(auto_interval),
-    )
+    if settings["auto_enabled"]:
+        logger.info(
+            "نخستین گزارش خودکار حدود %s دقیقه دیگر ارسال می‌شود.",
+            interval_label(settings["interval_minutes"]),
+        )
+    else:
+        logger.info("گزارش خودکار غیرفعال است؛ تا فعال‌سازی چیزی به کانال ارسال نمی‌شود.")
 
     offset = None
 
@@ -614,11 +771,16 @@ def main():
 
                         message = update.get("message")
 
-                        if message:
-                            try:
-                                handle_message(message, auto_interval_minutes)
-                            except Exception as error:
-                                logger.exception("خطای پردازش پیام: %s", error)
+                        if not message:
+                            continue
+
+                        if not is_owner(message):
+                            continue
+
+                        try:
+                            handle_message(message)
+                        except Exception as error:
+                            logger.exception("خطای پردازش پیام: %s", error)
 
             except requests.exceptions.RequestException as error:
                 logger.warning("خطای ارتباط با سرور: %s", error)
