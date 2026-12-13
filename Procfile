@@ -1,1 +1,1 @@
-worker: python app/bot.py
+worker: python -u main.py
