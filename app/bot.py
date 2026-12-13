@@ -62,19 +62,17 @@ MAX_AUTO_INTERVAL_MINUTES = 1440
 MAX_SEND_ATTEMPTS = 3
 DEFAULT_RETRY_AFTER = 5
 
+# تنظیمات محاسبه قیمت
+MITHQAL_GRAMS = 4.331806
+MAZANEH_ADJUSTMENT_TOMAN = 100_000
+USED_GOLD_PREMIUM = 0.07
+
+# ساعات فعالیت ارسال خودکار (به وقت تهران)
+ACTIVE_START_HOUR = 8
+ACTIVE_END_HOUR = 24  # تا 23:59:59
+
 # ایران از سال ۱۴۰۱ ساعت تابستانی ندارد؛ اختلاف ثابت ۳:۳۰ است.
 TEHRAN_FALLBACK_OFFSET = timezone(timedelta(hours=3, minutes=30), "Tehran")
-
-ITEMS = [
-    ("gram18", "طلای ۱۸ عیار"),
-    ("gram24", "طلای ۲۴ عیار"),
-    ("mazaneh", "مظنه هر مثقال"),
-    ("coin_full", "سکه تمام امامی"),
-    ("coin_half", "نیم سکه"),
-    ("coin_quarter", "ربع سکه"),
-    ("usd", "دلار تهران"),
-    ("ounce", "اونس جهانی"),
-]
 
 logger = logging.getLogger("dadrasgold")
 
@@ -335,6 +333,14 @@ def format_tehran_time(moment):
     return fa_digits(moment.strftime("%Y-%m-%d %H:%M"))
 
 
+def is_within_active_hours(now=None):
+    """بررسی می‌کند آیا الان در بازه فعالیت ارسال خودکار هستیم یا نه."""
+    if now is None:
+        now = datetime.now(get_tehran_timezone())
+
+    return ACTIVE_START_HOUR <= now.hour < ACTIVE_END_HOUR
+
+
 def get_prices():
     response = requests.get(
         PRICE_URL,
@@ -355,6 +361,20 @@ def build_price_report():
     data = get_prices()
     prices = data["prices"]
 
+    mazaneh_item = prices.get("mazaneh")
+    mazaneh_raw = to_number(mazaneh_item.get("price")) if isinstance(mazaneh_item, dict) else None
+
+    adjusted_mazaneh = None
+    gram18 = None
+    gram24 = None
+    used_gold = None
+
+    if mazaneh_raw is not None:
+        adjusted_mazaneh = mazaneh_raw + MAZANEH_ADJUSTMENT_TOMAN
+        gram18 = adjusted_mazaneh / MITHQAL_GRAMS
+        gram24 = gram18 * 4 / 3
+        used_gold = gram18 * (1 + USED_GOLD_PREMIUM)
+
     lines = [
         "📊 گزارش قیمت بازار",
         "🟡 قیمت زنده طلای دادرس",
@@ -362,7 +382,34 @@ def build_price_report():
         ""
     ]
 
-    for symbol, title in ITEMS:
+    # 1) مظنه (با افزودن مبلغ تنظیم)
+    if adjusted_mazaneh is not None:
+        lines.append(f"🔸 مظنه هر مثقال: {format_number(adjusted_mazaneh)} تومان")
+    else:
+        lines.append("▫️ مظنه هر مثقال: اطلاعات موجود نیست")
+
+    # 2) طلای ۱۸ عیار (محاسبه‌شده از مظنه جدید)
+    if gram18 is not None:
+        lines.append(f"🔸 طلای ۱۸ عیار: {format_number(gram18)} تومان")
+    else:
+        lines.append("▫️ طلای ۱۸ عیار: اطلاعات موجود نیست")
+
+    # 3) طلای ۲۴ عیار (محاسبه‌شده از مظنه جدید)
+    if gram24 is not None:
+        lines.append(f"🔸 طلای ۲۴ عیار: {format_number(gram24)} تومان")
+    else:
+        lines.append("▫️ طلای ۲۴ عیار: اطلاعات موجود نیست")
+
+    # بقیه موارد به ترتیب
+    rest_items = [
+        ("coin_full", "سکه تمام امامی"),
+        ("coin_half", "نیم سکه"),
+        ("coin_quarter", "ربع سکه"),
+        ("usd", "دلار تهران"),
+        ("ounce", "اونس جهانی"),
+    ]
+
+    for symbol, title in rest_items:
         item = prices.get(symbol)
 
         if not isinstance(item, dict):
@@ -396,14 +443,21 @@ def build_price_report():
                 f"آخرین به‌روزرسانی (به وقت تهران): {format_tehran_time(tehran_time)}"
             ])
         else:
-            logger.warning(
-                "زمان به‌روزرسانی قابل تبدیل نبود: %r", updated_at
-            )
+            logger.warning("زمان به‌روزرسانی قابل تبدیل نبود: %r", updated_at)
             lines.extend(["", f"آخرین به‌روزرسانی: {updated_at}"])
 
+    if used_gold is not None:
+        lines.extend([
+            "",
+            f"🔸 طلای دست‌دوم (۱۸ عیار +۷٪): {format_number(used_gold)} تومان",
+        ])
+    else:
+        lines.extend([
+            "",
+            "▫️ طلای دست‌دوم: اطلاعات موجود نیست",
+        ])
+
     lines.extend([
-        "",
-        "طلای دست‌دوم: در منبع فعلی موجود نیست.",
         "━━━━━━━━━━━━━━",
         "منبع: طلاسنج",
         "https://talasanj.info"
@@ -607,7 +661,8 @@ def handle_message(message):
             f"این ربات فقط برای @{OWNER_USERNAME} فعال است.\n"
             f"گزارش خودکار در کانال {CHANNEL_ID} ارسال می‌شود.\n"
             f"وضعیت فعلی گزارش خودکار: {status_line}\n"
-            f"بازه فعلی: هر {interval_label(settings['interval_minutes'])} دقیقه\n\n"
+            f"بازه فعلی: هر {interval_label(settings['interval_minutes'])} دقیقه\n"
+            f"ساعت فعالیت: {fa_digits('08:00')} تا {fa_digits('23:59')} (به وقت تهران)\n\n"
             "دستورات:\n"
             "/price - دریافت فوری قیمت‌ها\n"
             "/subscribe - فعال‌سازی/تنظیم زمان گزارش خودکار\n"
@@ -652,11 +707,16 @@ def handle_message(message):
         else:
             status = "غیرفعال"
 
+        within_active_hours = is_within_active_hours()
+        active_now = "بله" if within_active_hours else "خیر (خارج از ساعت فعالیت)"
+
         send_message(
             chat_id,
             "وضعیت ربات:\n"
             f"گزارش خودکار: {status}\n"
             f"بازه ارسال: هر {interval_label(settings['interval_minutes'])} دقیقه\n"
+            f"ساعت فعالیت: {fa_digits('08:00')} تا {fa_digits('23:59')} (به وقت تهران)\n"
+            f"در بازه فعالیت الان: {active_now}\n"
             f"کانال مقصد: {CHANNEL_ID}\n"
             f"مالک مجاز: @{OWNER_USERNAME}"
         )
@@ -696,11 +756,20 @@ def send_automatic_report_to_channel():
 def auto_report_loop(stop_event):
     """ارسال گزارش خودکار بر اساس بازه تنظیم‌شده."""
     last_sent_at = time.monotonic()
+    was_outside_active_hours = False
 
     while not stop_event.is_set():
         try:
             settings = get_settings()
-            if settings["auto_enabled"]:
+            within_active_hours = is_within_active_hours()
+
+            if settings["auto_enabled"] and within_active_hours:
+                if was_outside_active_hours:
+                    logger.info("بازه فعالیت شروع شد؛ ارسال خودکار فعال است.")
+                    was_outside_active_hours = False
+                    # در شروع بازه فعالیت، اولین گزارش بلافاصله ارسال شود.
+                    last_sent_at = 0.0
+
                 interval_seconds = max(
                     settings["interval_minutes"] * 60,
                     MIN_AUTO_INTERVAL_MINUTES * 60,
@@ -714,7 +783,13 @@ def auto_report_loop(stop_event):
                         logger.exception("خطا در ارسال گزارش خودکار: %s", error)
                     last_sent_at = time.monotonic()
             else:
-                # پس از فعال‌سازی دوباره، یک بازه کامل صبر شود.
+                # خارج از ساعات فعالیت یا غیرفعال: تایمر ریست شود تا در شروع بازه بعدی
+                # یک فاصله کامل صبر شود.
+                if settings["auto_enabled"] and not within_active_hours and not was_outside_active_hours:
+                    logger.info("خارج از ساعات فعالیت (۰۸:۰۰ تا ۲۳:۵۹)؛ ارسال خودکار موقتاً متوقف شد.")
+                    was_outside_active_hours = True
+                if not settings["auto_enabled"]:
+                    was_outside_active_hours = False
                 last_sent_at = time.monotonic()
         except Exception as error:
             logger.exception("خطا در حلقه گزارش خودکار: %s", error)
@@ -737,6 +812,7 @@ def main():
     logger.info("کانال مقصد: %s", CHANNEL_ID)
     logger.info("وضعیت ارسال خودکار: %s", "فعال" if settings["auto_enabled"] else "غیرفعال")
     logger.info("فاصله ارسال خودکار: %s دقیقه", settings["interval_minutes"])
+    logger.info("ساعت فعالیت ارسال خودکار: %02d:00 تا %02d:59 (تهران)", ACTIVE_START_HOUR, ACTIVE_END_HOUR - 1)
     logger.info("فایل پایگاه داده: %s", DB_PATH)
 
     set_bot_commands()
