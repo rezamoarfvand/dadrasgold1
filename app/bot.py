@@ -550,6 +550,7 @@ def set_bot_commands():
     """ثبت دستورات ربات در پنل بله (به‌صورت بهترین تلاش)."""
     commands = [
         {"command": "price", "description": "دریافت فوری قیمت‌ها"},
+        {"command": "sendchannel", "description": "ارسال فوری گزارش به کانال"},
         {"command": "subscribe", "description": "فعال‌سازی/تنظیم گزارش خودکار"},
         {"command": "unsubscribe", "description": "غیرفعال‌سازی گزارش خودکار"},
         {"command": "status", "description": "وضعیت ربات"},
@@ -665,6 +666,7 @@ def handle_message(message):
             f"ساعت فعالیت: {fa_digits('08:00')} تا {fa_digits('23:59')} (به وقت تهران)\n\n"
             "دستورات:\n"
             "/price - دریافت فوری قیمت‌ها\n"
+            "/sendchannel - ارسال فوری گزارش به کانال\n"
             "/subscribe - فعال‌سازی/تنظیم زمان گزارش خودکار\n"
             "/unsubscribe - غیرفعال‌سازی گزارش خودکار\n"
             "/status - وضعیت ربات\n"
@@ -682,6 +684,21 @@ def handle_message(message):
             send_message(
                 chat_id,
                 "دریافت قیمت‌ها با خطا مواجه شد. بعداً دوباره تلاش کنید."
+            )
+
+    elif command == "/sendchannel":
+        send_message(chat_id, f"در حال دریافت قیمت‌ها و ارسال به کانال {CHANNEL_ID}...")
+
+        try:
+            report = build_price_report()
+            send_message(CHANNEL_ID, report)
+            send_message(chat_id, f"گزارش با موفقیت به کانال {CHANNEL_ID} ارسال شد.")
+            logger.info("گزارش تستی/دستی توسط مالک به کانال ارسال شد.")
+        except Exception as error:
+            logger.exception("خطای ارسال دستی به کانال: %s", error)
+            send_message(
+                chat_id,
+                "ارسال گزارش به کانال با خطا مواجه شد. لاگ را بررسی کنید."
             )
 
     elif command == "/subscribe":
@@ -727,6 +744,7 @@ def handle_message(message):
             "راهنمای ربات طلای دادرس\n\n"
             "/start - شروع\n"
             "/price - قیمت فوری\n"
+            "/sendchannel - ارسال فوری گزارش به کانال\n"
             "/subscribe - فعال‌سازی/تنظیم زمان گزارش خودکار (ربات زمان را به دقیقه می‌پرسد)\n"
             "/unsubscribe - لغو گزارش خودکار\n"
             "/status - وضعیت ربات\n"
